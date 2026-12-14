@@ -1,82 +1,76 @@
 # Culprit
 
-**Find the commit that broke it - and why - without leaving your Codex session.**
+Culprit is a Codex plugin implemented as an MCP server for investigating regressions in a local Git repository. Its deterministic workflow is designed to reproduce a failing command, use `git bisect` to identify the first bad commit, explain the change, and propose a small fix without applying it automatically.
 
-Culprit is a [Codex](https://openai.com/codex) plugin (an MCP server) that turns a
-failing test or bug report into a root-caused fix. It:
+## Current implementation status
 
-1. **Reproduces** the failure so it's working from evidence, not a hunch.
-2. **Bisects** your git history with `git bisect run` to prove the exact offending commit.
-3. **Explains** the root cause by feeding the culprit diff + failure log to **GPT-5.6**.
-4. **Proposes** a minimal fix as a validated unified diff (never auto-applied).
+The deterministic core and MCP wiring are present. `reproduce_failure` runs a supplied command, and `find_regression` uses a good ref, a bad ref, and a test predicate to bisect history. The MCP server exposes the planned `explain_commit` and `propose_fix` tools, but the implementation in `src/llm.ts` is currently a stub and throws `not implemented` errors. The GPT-backed explanation and fix proposal workflow is therefore not usable in this repository snapshot.
 
-The deterministic bisect keeps the LLM honest: the culprit commit is *proven* by a
-reproducible predicate, and GPT-5.6 only reasons about a diff we already trust.
+Check [`PLAN.md`](PLAN.md) for the current milestone status. Do not treat the full LLM-assisted workflow described below as implemented until the M3 work is complete.
 
-> Built for **OpenAI Build Week** - Track: **Developer Tools**.
+## How the workflow is intended to work
 
----
+1. Reproduce a failure with the same command that demonstrates the bug.
+2. Run the command as a predicate across the commits between a known-good ref and a known-bad ref.
+3. Inspect the first bad commit and its patch alongside the failure output.
+4. Generate a minimal unified diff and validate it with `git apply --check`.
+5. Review and apply any proposed change yourself. Culprit does not apply fixes, commit, or push them.
 
-## Status
-
-Pre-build scaffolding. The MCP server, tools, and demo fixture are stubbed with
-their contracts defined in [`PLAN.md`](./PLAN.md). Implementation milestones M1-M5
-are tracked there. This README documents the intended setup/usage so judges (and
-future-me) can run it once the core lands.
+The bisect step is deterministic when the predicate is reliable: it exits successfully for a good revision and nonzero for a failing revision. A flaky or environment-dependent predicate can produce an incorrect result.
 
 ## Requirements
 
-- [Bun](https://bun.sh) >= 1.3 (or Node >= 20)
-- `git` >= 2.30 (for `git bisect run`)
-- An OpenAI API key with access to GPT-5.6
+- Bun 1.3 or later. The implementation uses Bun APIs, so Node.js alone is not a supported runtime.
+- Git 2.30 or later for `git bisect`.
+- An OpenAI API key with access to the configured model will be needed when the LLM tools are implemented. In this snapshot, `explain_commit` and `propose_fix` are not yet available even when a key is set.
 
-## Setup
+## Install and start the MCP server
 
 ```bash
 bun install
-cp .env.example .env   # then paste your OPENAI_API_KEY
+bun run src/server.ts
 ```
 
-## Register as a Codex MCP server
-
-Add to your Codex config (`~/.codex/config.toml`):
+The server uses the MCP stdio transport. To register it in `~/.codex/config.toml`, use an absolute path to the checked-out repository:
 
 ```toml
 [mcp_servers.culprit]
 command = "bun"
-args = ["run", "/absolute/path/to/culprit/src/server.ts"]
-env = { OPENAI_API_KEY = "sk-...", CULPRIT_MODEL = "gpt-5.6" }
+args = ["run", "/absolute/path/to/openai-hackerton/src/server.ts"]
 ```
 
-Then in a Codex session:
+Start a Codex session after registering the server. For the currently implemented deterministic tools, ask Codex to reproduce a failing command or bisect between a known-good and known-bad ref. The LLM-backed explanation and fix steps will fail until M3 is implemented.
 
-> "The test `bun test user.test.ts` is failing on main but passed last week.
-> Use culprit to find what broke it and propose a fix."
+Run the project tests with:
 
-Codex will call the `find_regression`, `explain_commit`, and `propose_fix` tools.
+```bash
+bun test
+```
 
-## Tools exposed
+## Tools
 
-| Tool | What it does |
-| --- | --- |
-| `reproduce_failure` | Runs the failing command, captures exit code + output. |
-| `find_regression` | Drives `git bisect run` between a good and bad ref, returns the culprit SHA. |
-| `explain_commit` | GPT-5.6 root-cause report from the culprit diff + failure log. |
-| `propose_fix` | GPT-5.6 minimal unified-diff fix, validated with `git apply --check`. |
+| Tool | Purpose | Status |
+| --- | --- | --- |
+| `reproduce_failure` | Run a command in a repository and return its exit status and output. | Implemented |
+| `find_regression` | Run a test predicate with `git bisect` to find the first bad commit. | Implemented |
+| `explain_commit` | Use a commit patch and failure log to generate a root-cause report. | Registered, LLM implementation pending |
+| `propose_fix` | Generate a unified diff and check it with `git apply --check`. | Registered, LLM implementation pending |
 
-## Safety
+## Architecture
 
-Culprit never rewrites history, commits, or pushes. It runs a local `git bisect`
-and **always** resets back to your original `HEAD`, refuses to run on a dirty
-working tree by default, caps bisect steps, and times out runaway commands. Fixes
-are proposals - applying them is a separate, human-approved step.
+- `src/server.ts` starts the MCP stdio server, publishes the tool schemas, validates arguments, and dispatches calls.
+- `src/tools/index.ts` defines the tool contracts and handlers.
+- `src/exec.ts` runs subprocesses with a timeout and captures output.
+- `src/git.ts` wraps Git operations, regression bisection, commit inspection, and patch validation.
+- `src/llm.ts` defines the planned structured root-cause and fix-proposal interfaces. The current implementations are unfinished stubs.
 
-## How Codex + GPT-5.6 were used
+## Safety and limitations
 
-See [`SUBMISSION.md`](./SUBMISSION.md) for the judged write-up. Short version:
-Codex scaffolded and iterated the MCP server and bisect driver; GPT-5.6 powers the
-`explain_commit` and `propose_fix` reasoning at runtime. Codex `/feedback` session
-ID for the core build is recorded in `SUBMISSION.md`.
+Culprit runs commands against the repository path supplied to a tool. The reproduction command is executed through a shell, so only run commands you trust and inspect the target repository before use.
+
+By default, bisection refuses a dirty working tree. The implementation brackets bisect with cleanup and attempts to restore the original ref in a `finally` block. Bisection has a step limit and subprocesses have timeouts. These safeguards do not replace backups or careful selection of the repository and refs.
+
+A proposed patch is checked with `git apply --check`; this validates whether it applies, not whether it is correct or safe. The fix remains a proposal for human review. Culprit does not rewrite history, commit, or push.
 
 ## License
 
